@@ -14,5 +14,8 @@ def create_app(config_class=Config):
     migrate.init_app(app, db)
     bcrypt.init_app(app)
     jwt.init_app(app)
+
+    from app.views import register_blueprints
+    register_blueprints(app)
     
     return app
