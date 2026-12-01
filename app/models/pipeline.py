@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, Index
+    Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Index
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -39,10 +39,11 @@ class Pipeline(db.Model):
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
-    updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
 
-    # relationships
     owner: Mapped["User"] = relationship(back_populates="pipelines")
     nodes: Mapped[list["Node"]] = relationship(
         back_populates="pipeline", cascade="all, delete-orphan"

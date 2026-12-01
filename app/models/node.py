@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    ForeignKey, Integer, String, Text, Index
+    ForeignKey, Integer, String, Text, DateTime, Index
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB, REAL
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -39,7 +39,7 @@ class Node(db.Model):
     position_x: Mapped[float] = mapped_column(REAL, nullable=False, default=0)
     position_y: Mapped[float] = mapped_column(REAL, nullable=False, default=0)
     config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     pipeline: Mapped["Pipeline"] = relationship(back_populates="nodes")
     outgoing_edges: Mapped[list["Edge"]] = relationship(
@@ -88,8 +88,8 @@ class NodeExecution(db.Model):
     )
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(String, nullable=False)
-    started_at: Mapped[datetime] = mapped_column(default=_utcnow)
-    finished_at: Mapped[datetime | None] = mapped_column()
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     output_data: Mapped[dict | None] = mapped_column(JSONB)
     error_message: Mapped[str | None] = mapped_column(Text)

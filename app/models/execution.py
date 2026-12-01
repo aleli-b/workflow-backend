@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    ForeignKey, Integer, String, Text, Index
+    ForeignKey, Integer, DateTime, String, Text, Index
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -38,11 +38,11 @@ class Execution(db.Model):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
-    started_at: Mapped[datetime | None] = mapped_column()
-    finished_at: Mapped[datetime | None] = mapped_column()
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     total_duration_ms: Mapped[int | None] = mapped_column(Integer)
     meta: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
 
     pipeline: Mapped["Pipeline"] = relationship(back_populates="executions")
     trigger_user: Mapped["User | None"] = relationship(
@@ -91,7 +91,7 @@ class ExecutionLog(db.Model):
     )
     level: Mapped[str] = mapped_column(String, nullable=False, default="info")
     message: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     execution: Mapped["Execution"] = relationship(back_populates="logs")
 
