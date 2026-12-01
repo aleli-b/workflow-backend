@@ -8,16 +8,13 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models import User
+from app.services.errors import (
+    ConflictError,
+    UnauthorizedError,
+    ValidationError,
+)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-
-class ValidationError(Exception):
-    pass
-
-
-class UserExistsError(Exception):
-    pass
 
 
 def register_user(email: str, username: str, password: str) -> User:
@@ -35,20 +32,20 @@ def register_user(email: str, username: str, password: str) -> User:
         db.select(User.id).where(or_(User.email == email, User.username == username))
     )
     if taken:
-        raise UserExistsError("email or username already in use")
+        raise ConflictError("email or username already in use")
 
     user = User(email=email, username=username)
     user.set_password(password)
     db.session.add(user)
     try:
         db.session.commit()
-    except IntegrityError:
+    except IntegrityError:  # two requests raced past the check above
         db.session.rollback()
-        raise UserExistsError("email or username already in use")
+        raise ConflictError("email or username already in use")
     return user
 
 
-def authenticate(email: str, password: str) -> User | None:
+def authenticate(email: str, password: str) -> User:
     user = db.session.scalar(
         db.select(User).where(User.email == email.strip().lower())
     )
@@ -58,7 +55,8 @@ def authenticate(email: str, password: str) -> User | None:
         or len(password.encode()) > 72
         or not user.check_password(password)
     ):
-        return None
+        # same message for every failure so attackers can't tell which emails exist
+        raise UnauthorizedError("invalid credentials")
 
     user.last_login_at = datetime.now(timezone.utc)
     db.session.commit()
@@ -73,5 +71,8 @@ def issue_tokens(user: User) -> dict:
     }
 
 
-def get_user(user_id: str) -> User | None:
-    return db.session.get(User, uuid.UUID(user_id))
+def get_active_user(user_id: str) -> User:
+    user = db.session.get(User, uuid.UUID(user_id))
+    if user is None or not user.is_active:
+        raise UnauthorizedError("unauthorized")
+    return user
