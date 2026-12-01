@@ -12,6 +12,19 @@ def register_error_handlers(app):
     def handle_service_error(e):
         return jsonify(error=str(e)), e.status
 
+def register_jwt_handlers():
+    @jwt.unauthorized_loader
+    def missing_token(reason):
+        return jsonify(error=reason), 401
+
+    @jwt.invalid_token_loader
+    def invalid_token(reason):
+        return jsonify(error=reason), 401
+
+    @jwt.expired_token_loader
+    def expired_token(_header, _payload):
+        return jsonify(error="token expired"), 401
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -20,6 +33,8 @@ def create_app(config_class=Config):
     migrate.init_app(app, db)
     bcrypt.init_app(app)
     jwt.init_app(app)
+    register_jwt_handlers()
+    register_error_handlers(app)
 
     from app.views import register_blueprints
     register_blueprints(app)
