@@ -1,0 +1,100 @@
+import uuid
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
+from sqlalchemy import (
+    ForeignKey, Integer, String, Text, Index
+)
+from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.extensions import db
+
+if TYPE_CHECKING:
+    from app.models.pipeline import Pipeline
+    from app.models.user import User
+    from app.models.node import NodeExecution
+
+
+def _uuid() -> uuid.UUID:
+    return uuid.uuid4()
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Execution(db.Model):
+    __tablename__ = "executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    pipeline_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("pipelines.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    triggered_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    started_at: Mapped[datetime | None] = mapped_column()
+    finished_at: Mapped[datetime | None] = mapped_column()
+    total_duration_ms: Mapped[int | None] = mapped_column(Integer)
+    meta: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+
+    pipeline: Mapped["Pipeline"] = relationship(back_populates="executions")
+    trigger_user: Mapped["User | None"] = relationship(
+        foreign_keys=[triggered_by]
+    )
+    node_executions: Mapped[list["NodeExecution"]] = relationship(
+        back_populates="execution", cascade="all, delete-orphan"
+    )
+    logs: Mapped[list["ExecutionLog"]] = relationship(
+        back_populates="execution", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("idx_executions_pipeline", "pipeline_id"),
+        Index(
+            "idx_executions_running",
+            "status",
+            postgresql_where=(status == "running"),
+        ),
+        Index("idx_executions_created", "created_at"),
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": str(self.id),
+            "pipeline_id": str(self.pipeline_id),
+            "triggered_by": str(self.triggered_by) if self.triggered_by else None,
+            "status": self.status,
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "total_duration_ms": self.total_duration_ms,
+            "created_at": self.created_at.isoformat(),
+        }
+
+class ExecutionLog(db.Model):
+    __tablename__ = "execution_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("executions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    node_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("nodes.id", ondelete="CASCADE")
+    )
+    level: Mapped[str] = mapped_column(String, nullable=False, default="info")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+
+    execution: Mapped["Execution"] = relationship(back_populates="logs")
+
+    __table_args__ = (
+        Index("idx_logs_execution", "execution_id", "created_at"),
+    )
