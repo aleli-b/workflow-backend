@@ -16,3 +16,7 @@ class NotFoundError(ServiceError):
 
 class ConflictError(ServiceError):
     status = 409
+
+
+class CycleError(ValidationError):
+    pass
