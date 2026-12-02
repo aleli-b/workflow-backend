@@ -5,6 +5,7 @@ from app.extensions import db
 from app.models import Node
 from app.services.errors import NotFoundError, ValidationError
 from app.services.pipelines import get_owned_pipeline
+from app.services.handlers import HANDLERS, validate_config
 
 NODE_TYPES = {"default", "input", "output"}
 
@@ -22,7 +23,7 @@ def _clean_label(value) -> str:
 
 
 def _clean_type(value) -> str:
-    if value not in NODE_TYPES:
+    if not isinstance(value, str) or value not in HANDLERS:
         raise ValidationError("unknown node type")
     return value
 
@@ -37,12 +38,6 @@ def _clean_position(value) -> tuple[float, float]:
             raise ValidationError(f"position.{axis} must be a finite number")
         coords.append(float(n))
     return coords[0], coords[1]
-
-
-def _clean_config(value) -> dict:
-    if not isinstance(value, dict):
-        raise ValidationError("config must be an object")
-    return value
 
 
 def get_owned_node(user_id: uuid.UUID, node_id: uuid.UUID) -> Node:
@@ -77,13 +72,14 @@ def create_node(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Node:
     data = _require_object(data)
     pipeline = get_owned_pipeline(user_id, pipeline_id)
     x, y = _clean_position(data.get("position", {"x": 0, "y": 0}))
+    node_type = _clean_type(data.get("type"))
     node = Node(
         pipeline_id=pipeline.id,
-        type=_clean_type(data.get("type", "default")),
+        type=node_type,
         label=_clean_label(data.get("label")),
         position_x=x,
         position_y=y,
-        config=_clean_config(data.get("config", {})),
+        config=validate_config(node_type, data.get("config", {})),
     )
     db.session.add(node)
     db.session.commit()
@@ -95,12 +91,12 @@ def update_node(user_id: uuid.UUID, node_id: uuid.UUID, data) -> Node:
     node = get_owned_node(user_id, node_id)
     if "label" in data:
         node.label = _clean_label(data["label"])
-    if "type" in data:
-        node.type = _clean_type(data["type"])
+    if "type" in data or "config" in data:
+        new_type = _clean_type(data["type"]) if "type" in data else node.type
+        node.config = validate_config(new_type, data.get("config", node.config))
+        node.type = new_type
     if "position" in data:
         node.position_x, node.position_y = _clean_position(data["position"])
-    if "config" in data:
-        node.config = _clean_config(data["config"])
     db.session.commit()
     return node
 

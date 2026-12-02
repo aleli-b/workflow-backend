@@ -23,3 +23,5 @@ class Config:
     JWT_REFRESH_TOKEN_EXPIRES = timedelta(days=30)
 
     MAX_CONTENT_LENGTH = 1 * 1024 * 1024
+    
+    HTTP_ALLOW_PRIVATE_HOSTS = os.environ.get("HTTP_ALLOW_PRIVATE_HOSTS") == "1"

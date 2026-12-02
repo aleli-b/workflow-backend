@@ -98,3 +98,12 @@ class ExecutionLog(db.Model):
     __table_args__ = (
         Index("idx_logs_execution", "execution_id", "created_at"),
     )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "node_id": str(self.node_id) if self.node_id else None,
+            "level": self.level,
+            "message": self.message,
+            "created_at": self.created_at.isoformat(),
+        }
