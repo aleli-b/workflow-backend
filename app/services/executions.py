@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 
 from flask import current_app
 
-from app.extensions import db
+from app.extensions import db, socketio
 from app.models import Edge, Execution, ExecutionLog, Node, NodeExecution, Pipeline
 from app.services.errors import ServiceError, ValidationError, NotFoundError, ConflictError
 from app.services.handlers import (
@@ -19,8 +19,25 @@ from app.utils.executions import topological_sort
 
 STALE_AFTER = timedelta(minutes=15)
 
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def execution_room(execution_id) -> str:
+    return f"execution:{execution_id}"
+
+
+def _emit(execution_id: uuid.UUID, event: str, payload: dict) -> None:
+    # Socket delivery is best-effort; the DB is the source of truth.
+    try:
+        socketio.emit(
+            event,
+            {"execution_id": str(execution_id), **payload},
+            to=execution_room(execution_id),
+        )
+    except Exception:
+        current_app.logger.exception("emit %s failed for %s", event, execution_id)
 
 
 def _plan(pipeline_id: uuid.UUID) -> list[Node]:
@@ -50,12 +67,12 @@ def _plan(pipeline_id: uuid.UUID) -> list[Node]:
 
 
 def _log(execution_id: uuid.UUID, node_id: uuid.UUID | None, level: str, message: str) -> None:
-    db.session.add(
-        ExecutionLog(
-            execution_id=execution_id, node_id=node_id, level=level, message=message
-        )
+    log = ExecutionLog(
+        execution_id=execution_id, node_id=node_id, level=level, message=message
     )
+    db.session.add(log)
     db.session.commit()
+    _emit(execution_id, "log", {"log": log.to_dict()})
 
 
 def _run_node(execution: Execution, node: Node) -> bool:
@@ -67,6 +84,7 @@ def _run_node(execution: Execution, node: Node) -> bool:
     )
     db.session.add(node_exec)
     db.session.commit()
+    _emit(execution.id, "node_started", {"node_execution": node_exec.to_dict()})
 
     ctx = RunContext(
         log=lambda level, message: _log(execution.id, node.id, level, message)
@@ -88,6 +106,8 @@ def _run_node(execution: Execution, node: Node) -> bool:
     node_exec.finished_at = _utcnow()
     node_exec.duration_ms = int((time.monotonic() - started) * 1000)
     db.session.commit()
+    _emit(execution.id, "node_finished", {"node_execution": node_exec.to_dict()})
+
     _log(
         execution.id,
         node.id,
@@ -100,17 +120,26 @@ def _run_node(execution: Execution, node: Node) -> bool:
 
 def _record_skipped(execution: Execution, node: Node) -> None:
     now = _utcnow()
-    db.session.add(
-        NodeExecution(
-            execution_id=execution.id,
-            node_id=node.id,
-            status="skipped",
-            started_at=now,
-            finished_at=now,
-            duration_ms=0,
-        )
+    skipped = NodeExecution(
+        execution_id=execution.id,
+        node_id=node.id,
+        status="skipped",
+        started_at=now,
+        finished_at=now,
+        duration_ms=0,
     )
+    db.session.add(skipped)
     db.session.commit()
+    _emit(execution.id, "node_finished", {"node_execution": skipped.to_dict()})
+
+
+def _finish(execution: Execution, status: str, error: str | None = None) -> None:
+    execution.status = status
+    execution.finished_at = _utcnow()
+    if error:
+        execution.meta = {"error": error}
+    db.session.commit()
+    _emit(execution.id, "execution_done", {"execution": execution.to_dict()})
 
 
 def _fail_execution(execution_id: uuid.UUID, message: str) -> None:
@@ -118,14 +147,10 @@ def _fail_execution(execution_id: uuid.UUID, message: str) -> None:
     execution = db.session.get(Execution, execution_id)
     if execution is None or execution.status in ("success", "failed"):
         return
-    execution.status = "failed"
-    execution.finished_at = _utcnow()
-    execution.meta = {"error": message}
-    db.session.commit()
+    _finish(execution, "failed", message)
 
 
 def start_execution(app, execution_id: uuid.UUID) -> None:
-
     def target():
         with app.app_context():
             try:
@@ -180,29 +205,26 @@ def execute_execution(execution_id: uuid.UUID) -> Execution:
     try:
         ordered = _plan(execution.pipeline_id)
     except ServiceError as e:
-        execution.status = "failed"
-        execution.finished_at = _utcnow()
-        execution.meta = {"error": str(e)}
-        db.session.commit()
+        _finish(execution, "failed", str(e))
         return execution
 
     execution.status = "running"
     execution.started_at = _utcnow()
     db.session.commit()
+    _emit(execution.id, "execution_started", {"execution": execution.to_dict()})
 
-    failed = False
+    failed_node: Node | None = None
     for node in ordered:
-        if failed:
+        if failed_node:
             _record_skipped(execution, node)
-        else:
-            failed = not _run_node(execution, node)
-
-    execution.status = "failed" if failed else "success"
-    execution.finished_at = _utcnow()
+        elif not _run_node(execution, node):
+            failed_node = node
     execution.total_duration_ms = int((time.monotonic() - started) * 1000)
-    db.session.commit()
+    if failed_node:
+        _finish(execution, "failed", f"node '{failed_node.label}' failed")
+    else:
+        _finish(execution, "success")
     return execution
-
 
 def get_owned_execution(user_id: uuid.UUID, execution_id: uuid.UUID) -> Execution:
     execution = db.session.scalar(

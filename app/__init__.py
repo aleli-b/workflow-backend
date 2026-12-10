@@ -1,8 +1,9 @@
 from flask import Flask, jsonify
 from app.config import Config
-from app.extensions import db, bcrypt, jwt
+from app.extensions import db, bcrypt, jwt, socketio
 from app.services.errors import ServiceError
 from flask_migrate import Migrate
+from app import sockets
 from app import models
 
 migrate = Migrate()
@@ -38,5 +39,7 @@ def create_app(config_class=Config):
 
     from app.views import register_blueprints
     register_blueprints(app)
+
+    socketio.init_app(app, async_mode='threading')
     
     return app

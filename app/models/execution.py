@@ -71,6 +71,7 @@ class Execution(db.Model):
             "pipeline_id": str(self.pipeline_id),
             "triggered_by": str(self.triggered_by) if self.triggered_by else None,
             "status": self.status,
+            "error": (self.meta or {}).get("error"),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "total_duration_ms": self.total_duration_ms,
