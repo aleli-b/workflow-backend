@@ -25,3 +25,14 @@ class Config:
     MAX_CONTENT_LENGTH = 1 * 1024 * 1024
     
     HTTP_ALLOW_PRIVATE_HOSTS = os.environ.get("HTTP_ALLOW_PRIVATE_HOSTS") == "1"
+
+    REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    CELERY = {
+        "broker_url": REDIS_URL,
+        "task_ignore_result": True,
+        "task_acks_late": True,
+        "task_reject_on_worker_lost": True,
+        "worker_prefetch_multiplier": 1,
+        "worker_pool": "threads",
+        "worker_concurrency": 8,
+    }

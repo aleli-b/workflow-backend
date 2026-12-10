@@ -17,13 +17,22 @@ MAX_DELAY_SECONDS = 30
 HTTP_TIMEOUT_SECONDS = 10
 HTTP_MAX_BODY_BYTES = 64 * 1024
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+MAX_NODE_TIMEOUT_SECONDS = 120
+MAX_RETRIES = 5
+DEFAULT_TIMEOUTS = {
+    "log": 5,
+    "delay": MAX_DELAY_SECONDS + 5,
+    "http": HTTP_TIMEOUT_SECONDS + 5,
+}
+DEFAULT_RETRIES = {"http": 3}
 
 
 class HandlerError(Exception):
 
-    def __init__(self, message: str, output: dict | None = None):
+    def __init__(self, message: str, output: dict | None = None, retryable: bool = False):
         super().__init__(message)
         self.output = output
+        self.retryable = retryable
 
 
 @dataclass
@@ -35,6 +44,9 @@ class Handler(NamedTuple):
     validate: Callable[[dict], dict]
     run: Callable[[dict, RunContext], dict]
 
+class RunOptions(NamedTuple):
+    timeout: float
+    retries: int
 
 def _validate_log(config: dict) -> dict:
     message = config.get("message")
@@ -93,7 +105,7 @@ def _assert_public_host(url: str) -> None:
     try:
         infos = socket.getaddrinfo(parts.hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
-        raise HandlerError("could not resolve host")
+        raise HandlerError("could not resolve host", retryable=True)
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if ip.version == 6 and ip.ipv4_mapped:
@@ -114,9 +126,9 @@ def _run_http(config: dict, ctx: RunContext) -> dict:
             stream=True,
         )
     except requests.Timeout:
-        raise HandlerError("request timed out")
+        raise HandlerError("request timed out", retryable=True)
     except requests.RequestException as e:
-        raise HandlerError(f"request failed: {type(e).__name__}")
+        raise HandlerError(f"request failed: {type(e).__name__}", retryable=True)
 
     with resp:
         raw, truncated = b"", False
@@ -126,7 +138,7 @@ def _run_http(config: dict, ctx: RunContext) -> dict:
                 raw, truncated = raw[:HTTP_MAX_BODY_BYTES], True
                 break
             if time.monotonic() > deadline:
-                raise HandlerError("request timed out")
+                raise HandlerError("request timed out", retryable=True)
         status = resp.status_code
 
     body = raw.decode("utf-8", errors="replace").replace("\x00", "")
@@ -135,7 +147,9 @@ def _run_http(config: dict, ctx: RunContext) -> dict:
         output["truncated"] = True
 
     if not 200 <= status < 300:
-        raise HandlerError(f"HTTP {status}", output=output)
+        raise HandlerError(
+            f"HTTP {status}", output=output, retryable=status == 429 or status >= 500
+        )
     return output
 
 
@@ -145,6 +159,27 @@ HANDLERS: dict[str, Handler] = {
     "http": Handler(_validate_http, _run_http),
 }
 
+def _clean_options(config: dict) -> dict:
+    cleaned = {}
+    if "timeout_seconds" in config:
+        timeout = config["timeout_seconds"]
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or not 0 < timeout <= MAX_NODE_TIMEOUT_SECONDS
+        ):
+            raise ValidationError(
+                f"timeout_seconds must be a number between 0 and {MAX_NODE_TIMEOUT_SECONDS}"
+            )
+        cleaned["timeout_seconds"] = timeout
+    if "retries" in config:
+        retries = config["retries"]
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_RETRIES:
+            raise ValidationError(f"retries must be an integer between 0 and {MAX_RETRIES}")
+        cleaned["retries"] = retries
+    return cleaned
+
 
 def validate_config(node_type: str, config) -> dict:
     if not isinstance(config, dict):
@@ -152,8 +187,14 @@ def validate_config(node_type: str, config) -> dict:
     handler = HANDLERS.get(node_type)
     if handler is None:
         raise ValidationError("unknown node type")
-    return handler.validate(config)
+    return {**handler.validate(config), **_clean_options(config)}
 
+def run_options(node_type: str, config: dict) -> RunOptions:
+    options = _clean_options(config)
+    return RunOptions(
+        timeout=options.get("timeout_seconds", DEFAULT_TIMEOUTS.get(node_type, 30)),
+        retries=options.get("retries", DEFAULT_RETRIES.get(node_type, 0)),
+    )
 
 def run_handler(node_type: str, config: dict, ctx: RunContext) -> dict:
     handler = HANDLERS.get(node_type)

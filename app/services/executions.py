@@ -1,6 +1,6 @@
 import time
-import uuid
 import threading
+import uuid
 from datetime import datetime, timezone, timedelta
 
 from flask import current_app
@@ -12,12 +12,16 @@ from app.services.handlers import (
     HandlerError,
     RunContext,
     run_handler,
+    run_options,
     validate_config,
 )
+
 from app.services.pipelines import get_owned_pipeline
 from app.utils.executions import topological_sort
 
 STALE_AFTER = timedelta(minutes=15)
+RETRY_BASE_SECONDS = 1
+RETRY_MAX_SECONDS = 10
 
 
 def _utcnow() -> datetime:
@@ -75,10 +79,42 @@ def _log(execution_id: uuid.UUID, node_id: uuid.UUID | None, level: str, message
     _emit(execution_id, "log", {"log": log.to_dict()})
 
 
-def _run_node(execution: Execution, node: Node) -> bool:
+def _call_handler(execution_id: uuid.UUID, node: Node, timeout: float) -> dict:
+    app = current_app._get_current_object()
+    node_id, node_type, config = node.id, node.type, dict(node.config)
+    stopped = threading.Event()
+    result: dict = {}
+
+    def log(level: str, message: str) -> None:
+        if not stopped.is_set():
+            _log(execution_id, node_id, level, message)
+
+    def target() -> None:
+        with app.app_context():
+            try:
+                result["output"] = run_handler(node_type, config, RunContext(log=log))
+            except Exception as e:
+                result["error"] = e
+
+    worker = threading.Thread(target=target, daemon=True, name=f"node-{node_id}")
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        # Threads can't be killed; the handler finishes on its own and is ignored.
+        stopped.set()
+        raise HandlerError(f"timed out after {timeout:g}s", retryable=True)
+    if "error" in result:
+        raise result["error"]
+    return result["output"]
+
+
+def _run_attempt(
+    execution: Execution, node: Node, attempt: int, timeout: float
+) -> tuple[NodeExecution, bool]:
     node_exec = NodeExecution(
         execution_id=execution.id,
         node_id=node.id,
+        attempt_number=attempt,
         status="started",
         started_at=_utcnow(),
     )
@@ -86,17 +122,16 @@ def _run_node(execution: Execution, node: Node) -> bool:
     db.session.commit()
     _emit(execution.id, "node_started", {"node_execution": node_exec.to_dict()})
 
-    ctx = RunContext(
-        log=lambda level, message: _log(execution.id, node.id, level, message)
-    )
     started = time.monotonic()
+    retryable = False
     try:
-        node_exec.output_data = run_handler(node.type, node.config, ctx)
+        node_exec.output_data = _call_handler(execution.id, node, timeout)
         node_exec.status = "success"
     except HandlerError as e:
         node_exec.status = "failed"
         node_exec.error_message = str(e)
         node_exec.output_data = e.output
+        retryable = e.retryable
     except Exception:
         db.session.rollback()
         current_app.logger.exception("node %s crashed", node.id)
@@ -113,9 +148,30 @@ def _run_node(execution: Execution, node: Node) -> bool:
         node.id,
         "info" if node_exec.status == "success" else "error",
         f"{node.label}: {node_exec.status}"
+        + (f" (attempt {attempt})" if attempt > 1 else "")
         + (f" ({node_exec.error_message})" if node_exec.error_message else ""),
     )
-    return node_exec.status == "success"
+    return node_exec, retryable
+
+
+def _run_node(execution: Execution, node: Node) -> bool:
+    options = run_options(node.type, node.config)
+    attempts = options.retries + 1
+    for attempt in range(1, attempts + 1):
+        node_exec, retryable = _run_attempt(execution, node, attempt, options.timeout)
+        if node_exec.status == "success":
+            return True
+        if not retryable or attempt == attempts:
+            return False
+        wait = min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_SECONDS)
+        _log(
+            execution.id,
+            node.id,
+            "warning",
+            f"{node.label}: retrying in {wait:g}s (attempt {attempt + 1} of {attempts})",
+        )
+        time.sleep(wait)
+    return False
 
 
 def _record_skipped(execution: Execution, node: Node) -> None:
@@ -150,18 +206,12 @@ def _fail_execution(execution_id: uuid.UUID, message: str) -> None:
     _finish(execution, "failed", message)
 
 
-def start_execution(app, execution_id: uuid.UUID) -> None:
-    def target():
-        with app.app_context():
-            try:
-                execute_execution(execution_id)
-            except Exception:
-                app.logger.exception("execution %s crashed", execution_id)
-                _fail_execution(execution_id, "internal error")
-
-    threading.Thread(
-        target=target, daemon=True, name=f"execution-{execution_id}"
-    ).start()
+def perform_execution(execution_id: uuid.UUID) -> None:
+    try:
+        execute_execution(execution_id)
+    except Exception:
+        current_app.logger.exception("execution %s crashed", execution_id)
+        _fail_execution(execution_id, "internal error")
 
 
 def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
@@ -200,6 +250,8 @@ def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
 
 def execute_execution(execution_id: uuid.UUID) -> Execution:
     execution = db.session.get(Execution, execution_id)
+    if execution is None or execution.status != "pending":
+        return execution
     started = time.monotonic()
 
     try:

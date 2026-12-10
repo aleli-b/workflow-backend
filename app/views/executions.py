@@ -1,19 +1,17 @@
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from app.services import executions as execution_service
 from app.utils.auth import current_user_id
+from app.tasks import run_execution
 
-bp = Blueprint("executions", __name__)  # no url_prefix: each route has its full path
-
+bp = Blueprint("executions", __name__)
 
 @bp.post("/pipelines/<uuid:pipeline_id>/executions")
 @jwt_required()
 def run_pipeline(pipeline_id):
     execution = execution_service.create_execution(current_user_id(), pipeline_id)
-    execution_service.start_execution(
-        current_app._get_current_object(), execution.id
-    )
+    run_execution.delay(str(execution.id))
     return jsonify(execution.to_dict()), 202
 
 
