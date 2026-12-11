@@ -6,7 +6,19 @@ from app.extensions import db
 from app.models import Edge, Node, Pipeline
 from app.services.errors import ConflictError, NotFoundError, ValidationError
 from app.services.pipelines import get_owned_pipeline
+from app.services.versions import lock_pipeline, record_version
 
+_REACHES = db.text("""
+    WITH RECURSIVE reachable(node_id) AS (
+        SELECT target_node_id FROM edges
+        WHERE pipeline_id = :pipeline_id AND source_node_id = :start
+        UNION
+        SELECT e.target_node_id FROM edges e
+        JOIN reachable r ON e.source_node_id = r.node_id
+        WHERE e.pipeline_id = :pipeline_id
+    )
+    SELECT EXISTS (SELECT 1 FROM reachable WHERE node_id = :goal)
+""")
 
 def _require_object(data) -> dict:
     if not isinstance(data, dict):
@@ -22,29 +34,13 @@ def _parse_node_id(value, field: str) -> uuid.UUID:
     except ValueError:
         raise ValidationError(f"{field} must be a node id")
 
-
 def _creates_cycle(
     pipeline_id: uuid.UUID, source_id: uuid.UUID, target_id: uuid.UUID
 ) -> bool:
-    rows = db.session.execute(
-        db.select(Edge.source_node_id, Edge.target_node_id).where(
-            Edge.pipeline_id == pipeline_id
-        )
-    ).all()
-    graph: dict[uuid.UUID, list[uuid.UUID]] = {}
-    for src, dst in rows:
-        graph.setdefault(src, []).append(dst)
-
-    stack, seen = [target_id], set()
-    while stack:
-        node = stack.pop()
-        if node == source_id:
-            return True
-        if node in seen:
-            continue
-        seen.add(node)
-        stack.extend(graph.get(node, []))
-    return False
+    return db.session.scalar(
+        _REACHES,
+        {"pipeline_id": str(pipeline_id), "start": str(target_id), "goal": str(source_id)},
+    )
 
 
 def get_owned_edge(user_id: uuid.UUID, edge_id: uuid.UUID) -> Edge:
@@ -80,6 +76,7 @@ def create_edge(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Edge:
     if source_id == target_id:
         raise ValidationError("a node can't connect to itself")
 
+    lock_pipeline(pipeline.id)
     found = set(
         db.session.scalars(
             db.select(Node.id).where(
@@ -101,6 +98,7 @@ def create_edge(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Edge:
     )
     db.session.add(edge)
     try:
+        record_version(pipeline.id, user_id)
         db.session.commit()
     except IntegrityError as e:
         db.session.rollback()
@@ -113,5 +111,8 @@ def create_edge(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Edge:
 
 def delete_edge(user_id: uuid.UUID, edge_id: uuid.UUID) -> None:
     edge = get_owned_edge(user_id, edge_id)
+    pipeline_id = edge.pipeline_id
+    lock_pipeline(pipeline_id)
     db.session.delete(edge)
+    record_version(pipeline_id, user_id)
     db.session.commit()

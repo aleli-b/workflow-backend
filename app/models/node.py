@@ -52,9 +52,6 @@ class Node(db.Model):
         back_populates="target_node",
         cascade="all, delete-orphan",
     )
-    node_executions: Mapped[list["NodeExecution"]] = relationship(
-        back_populates="node", cascade="all, delete-orphan"
-    )
 
     __table_args__ = (
         Index("idx_nodes_pipeline", "pipeline_id"),
@@ -81,11 +78,7 @@ class NodeExecution(db.Model):
         ForeignKey("executions.id", ondelete="CASCADE"),
         nullable=False,
     )
-    node_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("nodes.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    node_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(String, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
@@ -95,7 +88,6 @@ class NodeExecution(db.Model):
     error_message: Mapped[str | None] = mapped_column(Text)
 
     execution: Mapped["Execution"] = relationship(back_populates="node_executions")
-    node: Mapped["Node"] = relationship(back_populates="node_executions")
 
     __table_args__ = (
         Index("idx_node_exec_node", "node_id"),

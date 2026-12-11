@@ -43,6 +43,7 @@ class Execution(db.Model):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     total_duration_ms: Mapped[int | None] = mapped_column(Integer)
+    pipeline_version: Mapped[int | None] = mapped_column(Integer)
     meta: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
     pipeline: Mapped["Pipeline"] = relationship(back_populates="executions")
@@ -82,6 +83,7 @@ class Execution(db.Model):
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "total_duration_ms": self.total_duration_ms,
+            "pipeline_version": self.pipeline_version,
             "created_at": self.created_at.isoformat(),
         }
 
@@ -94,9 +96,7 @@ class ExecutionLog(db.Model):
         ForeignKey("executions.id", ondelete="CASCADE"),
         nullable=False,
     )
-    node_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("nodes.id", ondelete="CASCADE")
-    )
+    node_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     level: Mapped[str] = mapped_column(String, nullable=False, default="info")
     message: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

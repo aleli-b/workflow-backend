@@ -97,10 +97,18 @@ class PipelineVersion(db.Model):
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
-    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     pipeline: Mapped["Pipeline"] = relationship(back_populates="versions")
 
     __table_args__ = (
         UniqueConstraint("pipeline_id", "version", name="uq_pipeline_version"),
     )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": str(self.id),
+            "version": self.version,
+            "created_by": str(self.created_by) if self.created_by else None,
+            "created_at": self.created_at.isoformat(),
+        }

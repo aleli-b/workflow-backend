@@ -21,6 +21,7 @@ from app.models.execution import ACTIVE_STATUSES
 
 from app.services.pipelines import get_owned_pipeline
 from app.utils.executions import topological_sort
+from app.services.versions import record_version
 
 STALE_AFTER = timedelta(minutes=15)
 RETRY_BASE_SECONDS = 1
@@ -273,8 +274,12 @@ def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
     if active:
         raise ConflictError("pipeline is already running")
 
+    version = record_version(pipeline.id, user_id, coalesce=False)
     execution = Execution(
-        pipeline_id=pipeline.id, triggered_by=user_id, status="pending"
+        pipeline_id=pipeline.id,
+        triggered_by=user_id,
+        status="pending",
+        pipeline_version=version.version,
     )
     db.session.add(execution)
     try:

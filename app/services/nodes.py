@@ -6,6 +6,7 @@ from app.models import Node
 from app.services.errors import NotFoundError, ValidationError
 from app.services.pipelines import get_owned_pipeline
 from app.services.handlers import HANDLERS, validate_config
+from app.services.versions import lock_pipeline, record_version
 
 NODE_TYPES = {"default", "input", "output"}
 
@@ -71,6 +72,7 @@ def list_nodes(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> list[Node]:
 def create_node(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Node:
     data = _require_object(data)
     pipeline = get_owned_pipeline(user_id, pipeline_id)
+    lock_pipeline(pipeline.id)
     x, y = _clean_position(data.get("position", {"x": 0, "y": 0}))
     node_type = _clean_type(data.get("type"))
     node = Node(
@@ -82,6 +84,7 @@ def create_node(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Node:
         config=validate_config(node_type, data.get("config", {})),
     )
     db.session.add(node)
+    record_version(pipeline.id, user_id)
     db.session.commit()
     return node
 
@@ -89,6 +92,7 @@ def create_node(user_id: uuid.UUID, pipeline_id: uuid.UUID, data) -> Node:
 def update_node(user_id: uuid.UUID, node_id: uuid.UUID, data) -> Node:
     data = _require_object(data)
     node = get_owned_node(user_id, node_id)
+    lock_pipeline(node.pipeline_id)
     if "label" in data:
         node.label = _clean_label(data["label"])
     if "type" in data or "config" in data:
@@ -97,11 +101,15 @@ def update_node(user_id: uuid.UUID, node_id: uuid.UUID, data) -> Node:
         node.type = new_type
     if "position" in data:
         node.position_x, node.position_y = _clean_position(data["position"])
+    record_version(node.pipeline_id, user_id)
     db.session.commit()
     return node
 
 
 def delete_node(user_id: uuid.UUID, node_id: uuid.UUID) -> None:
     node = get_owned_node(user_id, node_id)
+    pipeline_id = node.pipeline_id
+    lock_pipeline(pipeline_id)
     db.session.delete(node)
+    record_version(pipeline_id, user_id)
     db.session.commit()

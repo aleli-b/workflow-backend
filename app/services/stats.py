@@ -1,0 +1,46 @@
+import uuid
+
+from app.extensions import db
+from app.services.pipelines import get_owned_pipeline
+
+EMPTY = {
+    "total_runs": 0,
+    "success_rate": None,
+    "median_duration_ms": None,
+    "rolling_avg_duration_ms": None,
+    "last_run_at": None,
+}
+
+
+def _row(row) -> dict:
+    data = dict(row._mapping)
+    data["pipeline_id"] = str(data["pipeline_id"])
+    data["last_run_at"] = data["last_run_at"].isoformat() if data["last_run_at"] else None
+    return data
+
+
+def get_stats(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> dict:
+    pipeline = get_owned_pipeline(user_id, pipeline_id)
+    row = db.session.execute(
+        db.text("SELECT * FROM pipeline_stats WHERE pipeline_id = :id"),
+        {"id": str(pipeline.id)},
+    ).first()
+    return _row(row) if row else {"pipeline_id": str(pipeline.id), **EMPTY}
+
+
+def list_stats(user_id: uuid.UUID) -> list[dict]:
+    rows = db.session.execute(
+        db.text("""
+            SELECT s.* FROM pipeline_stats s
+            JOIN pipelines p ON p.id = s.pipeline_id
+            WHERE p.owner_id = :user_id AND p.is_active
+            ORDER BY p.created_at DESC
+        """),
+        {"user_id": str(user_id)},
+    )
+    return [_row(r) for r in rows]
+
+
+def refresh_stats() -> None:
+    db.session.execute(db.text("REFRESH MATERIALIZED VIEW CONCURRENTLY pipeline_stats"))
+    db.session.commit()

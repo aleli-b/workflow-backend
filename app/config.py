@@ -35,4 +35,7 @@ class Config:
         "worker_prefetch_multiplier": 1,
         "worker_pool": "threads",
         "worker_concurrency": 8,
+        "beat_schedule": {
+            "refresh-pipeline-stats": {"task": "stats.refresh", "schedule": 60.0},
+        },
     }
