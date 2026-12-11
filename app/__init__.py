@@ -4,6 +4,7 @@ from app.extensions import db, bcrypt, jwt, socketio
 from app.services.errors import ServiceError
 from app.celery_app import celery_init_app
 from flask_migrate import Migrate
+from flask_cors import CORS
 from app import sockets
 from app import models
 from app import tasks
@@ -42,8 +43,13 @@ def create_app(config_class=Config):
     from app.views import register_blueprints
     register_blueprints(app)
 
+    CORS(app, origins=[app.config["FRONTEND_URL"]])
+
     socketio.init_app(
-        app, async_mode="threading", message_queue=app.config["REDIS_URL"]
+        app,
+        async_mode="threading",
+        message_queue=app.config["REDIS_URL"],
+        cors_allowed_origins=[app.config["FRONTEND_URL"]],
     )
 
     celery_init_app(app)
