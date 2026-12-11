@@ -74,6 +74,9 @@ def record_version(
         created_by=user_id,
     )
     db.session.add(version)
+    db.session.execute(
+        db.update(Pipeline).where(Pipeline.id == pipeline_id).values(version=version.version)
+    )
     return version
 
 

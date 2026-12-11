@@ -16,6 +16,7 @@ def _row(row) -> dict:
     data = dict(row._mapping)
     data["pipeline_id"] = str(data["pipeline_id"])
     data["last_run_at"] = data["last_run_at"].isoformat() if data["last_run_at"] else None
+    data["total_runs"] = data["total_runs"] or 0
     return data
 
 
@@ -31,8 +32,11 @@ def get_stats(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> dict:
 def list_stats(user_id: uuid.UUID) -> list[dict]:
     rows = db.session.execute(
         db.text("""
-            SELECT s.* FROM pipeline_stats s
-            JOIN pipelines p ON p.id = s.pipeline_id
+            SELECT p.id AS pipeline_id, p.name,
+                   s.total_runs, s.success_rate, s.median_duration_ms,
+                   s.rolling_avg_duration_ms, s.last_run_at
+            FROM pipelines p
+            LEFT JOIN pipeline_stats s ON s.pipeline_id = p.id
             WHERE p.owner_id = :user_id AND p.is_active
             ORDER BY p.created_at DESC
         """),
