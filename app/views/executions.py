@@ -34,3 +34,9 @@ def list_logs(execution_id):
     after = max(request.args.get("after", 0, type=int), 0)
     logs = execution_service.list_logs(current_user_id(), execution_id, after_id=after)
     return jsonify([log.to_dict() for log in logs])
+
+@bp.post("/executions/<uuid:execution_id>/cancel")
+@jwt_required()
+def cancel_execution(execution_id):
+    execution = execution_service.cancel_execution(current_user_id(), execution_id)
+    return jsonify(execution.to_dict()), 202

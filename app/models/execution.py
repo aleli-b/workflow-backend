@@ -22,6 +22,7 @@ def _uuid() -> uuid.UUID:
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
+ACTIVE_STATUSES = ("pending", "running", "cancelling")
 
 class Execution(db.Model):
     __tablename__ = "executions"
@@ -61,6 +62,12 @@ class Execution(db.Model):
             "idx_executions_running",
             "status",
             postgresql_where=(status == "running"),
+        ),
+        Index(
+            "uq_executions_pipeline_active",
+            "pipeline_id",
+            unique=True,
+            postgresql_where=status.in_(ACTIVE_STATUSES),
         ),
         Index("idx_executions_created", "created_at"),
     )

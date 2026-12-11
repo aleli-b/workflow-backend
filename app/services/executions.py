@@ -16,12 +16,19 @@ from app.services.handlers import (
     validate_config,
 )
 
+from sqlalchemy.exc import IntegrityError
+from app.models.execution import ACTIVE_STATUSES
+
 from app.services.pipelines import get_owned_pipeline
 from app.utils.executions import topological_sort
 
 STALE_AFTER = timedelta(minutes=15)
 RETRY_BASE_SECONDS = 1
 RETRY_MAX_SECONDS = 10
+CANCEL_POLL_SECONDS = 0.25
+
+class Cancelled(Exception):
+    pass
 
 
 def _utcnow() -> datetime:
@@ -78,6 +85,21 @@ def _log(execution_id: uuid.UUID, node_id: uuid.UUID | None, level: str, message
     db.session.commit()
     _emit(execution_id, "log", {"log": log.to_dict()})
 
+def _cancel_requested(execution_id: uuid.UUID) -> bool:
+    status = db.session.scalar(
+        db.select(Execution.status).where(Execution.id == execution_id)
+    )
+    return status == "cancelling"
+
+
+def _sleep_unless_cancelled(execution_id: uuid.UUID, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        if _cancel_requested(execution_id):
+            return True
+        time.sleep(min(remaining, CANCEL_POLL_SECONDS))
+    return _cancel_requested(execution_id)
+
 
 def _call_handler(execution_id: uuid.UUID, node: Node, timeout: float) -> dict:
     app = current_app._get_current_object()
@@ -98,11 +120,18 @@ def _call_handler(execution_id: uuid.UUID, node: Node, timeout: float) -> dict:
 
     worker = threading.Thread(target=target, daemon=True, name=f"node-{node_id}")
     worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        # Threads can't be killed; the handler finishes on its own and is ignored.
-        stopped.set()
-        raise HandlerError(f"timed out after {timeout:g}s", retryable=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        worker.join(max(0.0, min(remaining, CANCEL_POLL_SECONDS)))
+        if not worker.is_alive():
+            break
+        if _cancel_requested(execution_id):
+            stopped.set()
+            raise Cancelled()
+        if time.monotonic() >= deadline:
+            stopped.set()
+            raise HandlerError(f"timed out after {timeout:g}s", retryable=True)
     if "error" in result:
         raise result["error"]
     return result["output"]
@@ -127,6 +156,9 @@ def _run_attempt(
     try:
         node_exec.output_data = _call_handler(execution.id, node, timeout)
         node_exec.status = "success"
+    except Cancelled:
+        node_exec.status = "cancelled"
+        node_exec.error_message = "cancelled by user"
     except HandlerError as e:
         node_exec.status = "failed"
         node_exec.error_message = str(e)
@@ -153,16 +185,15 @@ def _run_attempt(
     )
     return node_exec, retryable
 
-
-def _run_node(execution: Execution, node: Node) -> bool:
+def _run_node(execution: Execution, node: Node) -> str:
     options = run_options(node.type, node.config)
     attempts = options.retries + 1
     for attempt in range(1, attempts + 1):
         node_exec, retryable = _run_attempt(execution, node, attempt, options.timeout)
-        if node_exec.status == "success":
-            return True
+        if node_exec.status in ("success", "cancelled"):
+            return node_exec.status
         if not retryable or attempt == attempts:
-            return False
+            return "failed"
         wait = min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_SECONDS)
         _log(
             execution.id,
@@ -170,16 +201,18 @@ def _run_node(execution: Execution, node: Node) -> bool:
             "warning",
             f"{node.label}: retrying in {wait:g}s (attempt {attempt + 1} of {attempts})",
         )
-        time.sleep(wait)
-    return False
+        if _sleep_unless_cancelled(execution.id, wait):
+            return "cancelled"
+    return "failed"
 
 
-def _record_skipped(execution: Execution, node: Node) -> None:
+def _record_skipped(execution: Execution, node: Node, reason: str | None = None) -> None:
     now = _utcnow()
     skipped = NodeExecution(
         execution_id=execution.id,
         node_id=node.id,
         status="skipped",
+        error_message=reason,
         started_at=now,
         finished_at=now,
         duration_ms=0,
@@ -222,7 +255,7 @@ def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
         db.update(Execution)
         .where(
             Execution.pipeline_id == pipeline.id,
-            Execution.status.in_(("pending", "running")),
+            Execution.status.in_(ACTIVE_STATUSES),
             Execution.created_at <= _utcnow() - STALE_AFTER,
         )
         .values(status="failed", finished_at=_utcnow(), meta={"error": "abandoned"})
@@ -232,7 +265,7 @@ def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
         db.select(Execution.id)
         .where(
             Execution.pipeline_id == pipeline.id,
-            Execution.status.in_(("pending", "running")),
+            Execution.status.in_(ACTIVE_STATUSES),
             Execution.created_at > _utcnow() - STALE_AFTER,
         )
         .limit(1)
@@ -244,13 +277,23 @@ def create_execution(user_id: uuid.UUID, pipeline_id: uuid.UUID) -> Execution:
         pipeline_id=pipeline.id, triggered_by=user_id, status="pending"
     )
     db.session.add(execution)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:  # a concurrent request inserted its active run first
+        db.session.rollback()
+        raise ConflictError("pipeline is already running")
     return execution
 
 
-def execute_execution(execution_id: uuid.UUID) -> Execution:
+def execute_execution(execution_id: uuid.UUID) -> Execution | None:
+    claimed = db.session.execute(
+        db.update(Execution)
+        .where(Execution.id == execution_id, Execution.status == "pending")
+        .values(status="running", started_at=_utcnow())
+    ).rowcount
+    db.session.commit()
     execution = db.session.get(Execution, execution_id)
-    if execution is None or execution.status != "pending":
+    if not claimed:
         return execution
     started = time.monotonic()
 
@@ -260,20 +303,26 @@ def execute_execution(execution_id: uuid.UUID) -> Execution:
         _finish(execution, "failed", str(e))
         return execution
 
-    execution.status = "running"
-    execution.started_at = _utcnow()
-    db.session.commit()
     _emit(execution.id, "execution_started", {"execution": execution.to_dict()})
 
-    failed_node: Node | None = None
+    outcome, failed_node = "success", None
     for node in ordered:
-        if failed_node:
+        if outcome == "success" and _cancel_requested(execution.id):
+            outcome = "cancelled"
+        if outcome == "failed":
             _record_skipped(execution, node)
-        elif not _run_node(execution, node):
-            failed_node = node
+        elif outcome == "cancelled":
+            _record_skipped(execution, node, "cancelled by user")
+        else:
+            outcome = _run_node(execution, node)
+            if outcome == "failed":
+                failed_node = node
+
     execution.total_duration_ms = int((time.monotonic() - started) * 1000)
-    if failed_node:
+    if outcome == "failed":
         _finish(execution, "failed", f"node '{failed_node.label}' failed")
+    elif outcome == "cancelled":
+        _finish(execution, "cancelled", "cancelled by user")
     else:
         _finish(execution, "success")
     return execution
@@ -290,6 +339,33 @@ def get_owned_execution(user_id: uuid.UUID, execution_id: uuid.UUID) -> Executio
     )
     if execution is None:
         raise NotFoundError("execution not found")
+    return execution
+
+
+def cancel_execution(user_id: uuid.UUID, execution_id: uuid.UUID) -> Execution:
+    execution = get_owned_execution(user_id, execution_id)
+
+    def transition(from_status: str, **values) -> bool:
+        return db.session.execute(
+            db.update(Execution)
+            .where(Execution.id == execution.id, Execution.status == from_status)
+            .values(**values)
+        ).rowcount == 1
+
+    if transition("pending", status="cancelled", finished_at=_utcnow(),
+                  meta={"error": "cancelled by user"}):
+        event = "execution_done"
+    elif transition("running", status="cancelling"):
+        event = "execution_updated"
+    else:
+        db.session.rollback()
+        db.session.refresh(execution)
+        if execution.status == "cancelling":
+            return execution
+        raise ConflictError("execution is not running")
+
+    db.session.commit()
+    _emit(execution.id, event, {"execution": execution.to_dict()})
     return execution
 
 
